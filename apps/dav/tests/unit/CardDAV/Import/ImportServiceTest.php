@@ -169,4 +169,77 @@ class ImportServiceTest extends \Test\TestCase {
 		}
 	}
 
+
+	public function testImportLegacyVCardPreservesLabelsAndQuotedPrintable(): void {
+		$stream = fopen('php://memory', 'r+');
+		fwrite($stream,
+			"BEGIN:VCARD\r\nVERSION:2.1\r\nN:Test;;;;\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=41=42=\r\n=43=44\r\n"
+			. "TEL;X-Example, Label;PREF:123\r\nTEL;X-Büro:456\r\nEMAIL;X-Example Label:test@example.invalid\r\nUID:keep-me\r\nEND:VCARD\r\n"
+		);
+		rewind($stream);
+		$cards = iterator_to_array($this->service->importText($stream), false);
+		$this->assertCount(1, $cards);
+		$card = Reader::read($cards[0]->serialize());
+		$this->assertSame('3.0', (string)$card->VERSION);
+		$this->assertSame('ABCD', (string)$card->FN);
+		$this->assertSame('keep-me', (string)$card->UID);
+		$tels = $card->select('TEL');
+		$this->assertContains('X-Example, Label', $tels[0]['TYPE']->getParts());
+		$this->assertContains('PREF', $tels[0]['TYPE']->getParts());
+		$this->assertContains('X-Büro', $tels[1]['TYPE']->getParts());
+		$this->assertContains('X-Example Label', $card->EMAIL['TYPE']->getParts());
+	}
+
+	public function testImportLegacyVCardWithMissingNameAndEmptyCard(): void {
+		$stream = fopen('php://memory', 'r+');
+		fwrite($stream,
+			"BEGIN:VCARD\r\nVERSION:2.1\r\nTEL:123\r\nEND:VCARD\r\n"
+			. "BEGIN:VCARD\r\nVERSION:2.1\r\nEND:VCARD\r\n"
+			. "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:modern\r\nFN:Modern\r\nEND:VCARD\r\n"
+		);
+		rewind($stream);
+		$cards = iterator_to_array($this->service->importText($stream), false);
+		$this->assertCount(3, $cards);
+		$this->assertSame('123', (string)$cards[0]->FN);
+		$this->assertTrue(isset($cards[0]->N));
+		$this->assertInstanceOf(ImportObjectEvent::class, $cards[1]);
+		$this->assertSame(ImportDisposition::Error, $cards[1]->disposition);
+		$this->assertSame('4.0', (string)$cards[2]->VERSION);
+		$this->assertSame('modern', (string)$cards[2]->UID);
+	}
+
+
+	public static function legacyValidationPolicyProvider(): array {
+		return [
+			'skip' => [ContactsImportOptions::VALIDATE_SKIP, 2],
+			'fail' => [ContactsImportOptions::VALIDATE_FAIL, 1],
+		];
+	}
+
+	#[DataProvider('legacyValidationPolicyProvider')]
+	public function testImportLegacyEmptyCardValidationPolicy(int $policy, int $created): void {
+		$stream = fopen('php://memory', 'r+');
+		fwrite($stream,
+			"BEGIN:VCARD\r\nVERSION:2.1\r\nTEL:123\r\nEND:VCARD\r\n"
+			. "BEGIN:VCARD\r\nVERSION:2.1\r\nEND:VCARD\r\n"
+			. "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:modern\r\nFN:Modern\r\nEND:VCARD\r\n"
+		);
+		rewind($stream);
+		$options = new ContactsImportOptions();
+		$options->setValidate($policy);
+		$options->setErrors(ContactsImportOptions::ERROR_FAIL);
+		$this->addressBook->method('getKey')->willReturn('1');
+		$this->backend->expects($this->exactly($created))->method('getCardByUID')->willReturn(null);
+		$this->backend->expects($this->exactly($created))->method('createCard')->willReturn('etag');
+		$result = iterator_to_array($this->service->import($stream, $this->addressBook, $options), false);
+
+		$this->assertCount($created + 1, $result);
+		$this->assertSame(ImportDisposition::Created, $result[0]->disposition);
+		$this->assertSame(ImportDisposition::Error, $result[1]->disposition);
+		$this->assertStringContainsString('Empty vCard', $result[1]->errors[0]);
+		if ($policy === ContactsImportOptions::VALIDATE_SKIP) {
+			$this->assertSame(ImportDisposition::Created, $result[2]->disposition);
+		}
+	}
+
 }

@@ -15,6 +15,7 @@ use OCA\DAV\CardDAV\AddressBookImpl;
 use OCA\DAV\CardDAV\CardDavBackend;
 use OCP\Contacts\ContactsImportOptions;
 use Sabre\VObject\Component\VCard;
+use Sabre\VObject\Document;
 use Sabre\VObject\Node;
 use Sabre\VObject\ParseException;
 use Sabre\VObject\Reader;
@@ -75,9 +76,55 @@ class ImportService {
 			$instance = $instances[0];
 			$sObjectContents = $importer->extract($instance[2], $instance[3]);
 			try {
-				$vObject = Reader::read($sObjectContents);
+				$legacy = preg_match('/^VERSION:2\.1\r?$/mi', $sObjectContents) === 1;
+				if ($legacy) {
+					// Android writes bare X- extension types, including spaces,
+					// commas and non-ASCII characters, in property parameters.
+					$sObjectContents = preg_replace_callback(
+						'/^((?:[A-Z0-9-]+\.)?(?:TEL|EMAIL|ADR))(;[^:\r\n"]*):/mi',
+						static function (array $m): string {
+							return $m[1] . preg_replace_callback(
+								'/;(X-[^;=:"\r\n]+)(?=;|$)/i',
+								static fn (array $p): string => ';TYPE="' . $p[1] . '"',
+								$m[2]
+							) . ':';
+						},
+						$sObjectContents
+					);
+				}
+				$vObject = Reader::read($sObjectContents, $legacy ? Reader::OPTION_FORGIVING : 0);
 				if (!$vObject instanceof VCard) {
 					throw new ParseException('Expected a vCard component');
+				}
+				if ($legacy) {
+					if (count($vObject->children()) === 1 && isset($vObject->VERSION)) {
+						yield 'validationError' => new ImportObjectEvent(
+							identifier: null,
+							disposition: ImportDisposition::Error,
+							errors: ['Empty vCard contains no contact properties'],
+						);
+						continue;
+					}
+					$vObject = $vObject->convert(Document::VCARD30);
+					if (!isset($vObject->FN) || trim((string)$vObject->FN) === '') {
+						$displayName = '';
+						foreach (['N', 'ORG', 'EMAIL', 'TEL'] as $field) {
+							if (isset($vObject->{$field})) {
+								$candidate = trim((string)$vObject->{$field});
+								if ($field === 'N' || $field === 'ORG') {
+									$candidate = trim(str_replace(';', ' ', $candidate));
+								}
+								if ($candidate !== '') {
+									$displayName = $candidate;
+									break;
+								}
+							}
+						}
+						$vObject->FN = $displayName;
+					}
+					if (!isset($vObject->N)) {
+						$vObject->add('N', ['', '', '', '', '']);
+					}
 				}
 			} catch (ParseException $e) {
 				yield new ImportObjectEvent(
@@ -113,7 +160,8 @@ class ImportService {
 			}
 			if ($value instanceof ImportObjectEvent) {
 				yield $value;
-				if ($options->getErrors() === $options::ERROR_FAIL) {
+				if (($key === 'validationError' && $options->getValidate() === $options::VALIDATE_FAIL)
+					|| ($key !== 'validationError' && $options->getErrors() === $options::ERROR_FAIL)) {
 					return;
 				}
 				continue;
